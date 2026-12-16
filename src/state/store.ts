@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 
 // ============================================================================
 // CANONICAL SCENE GRAPH & IPC TYPES (Synced 1:1 with SRS/ARCHITECTURE.md)
@@ -225,6 +226,15 @@ export interface ViewportCamera {
 // ZUSTAND STORE & TYPED IPC ACTIONS
 // ============================================================================
 
+const initialFontScale = (() => {
+  const saved = Number(localStorage.getItem("luminar.uiFontScale") ?? "100");
+  const clamped = Number.isFinite(saved) ? Math.min(150, Math.max(85, Math.round(saved))) : 100;
+  if (typeof document !== "undefined") {
+    document.documentElement.style.fontSize = `${(16 * clamped) / 100}px`;
+  }
+  return clamped;
+})();
+
 export interface LuminarStore {
   manifest: DocumentManifest | null;
   filePath: string | null;
@@ -242,12 +252,15 @@ export interface LuminarStore {
   layerPanelOpen: boolean;
   latexModalOpen: boolean;
   editingLatexObjectId: UUID | null;
+  settingsModalOpen: boolean;
+  uiFontScale: number; // percentage: 85 to 150 (default 100)
   toastMessage: string | null;
 
   // Document Lifecycle Actions
   createDocument: (title?: string, widthPt?: number, heightPt?: number) => Promise<void>;
   openDocument: (path: string) => Promise<void>;
   saveDocument: (path?: string) => Promise<void>;
+  importPdf: (insertAtPage?: number) => Promise<void>;
   applyPatch: (patch: CommandPatch) => Promise<void>;
   undo: () => Promise<void>;
   redo: () => Promise<void>;
@@ -260,6 +273,8 @@ export interface LuminarStore {
   setCamera: (partial: Partial<ViewportCamera>) => void;
   toggleZenMode: () => void;
   toggleLayerPanel: () => void;
+  toggleSettingsModal: (open?: boolean) => void;
+  setUiFontScale: (scale: number) => void;
   openLatexStudio: (objectId?: UUID | null) => void;
   closeLatexStudio: () => void;
   notify: (msg: string | null) => void;
@@ -282,10 +297,12 @@ export const useLuminarStore = create<LuminarStore>((set, get) => ({
   layerPanelOpen: true,
   latexModalOpen: false,
   editingLatexObjectId: null,
+  settingsModalOpen: false,
+  uiFontScale: initialFontScale,
   toastMessage: null,
 
   createDocument: async (title = "Untitled Luminar", widthPt = 595.28, heightPt = 841.89) => {
-    const manifest = await invoke<DocumentManifest>("doc_create", {
+    const manifest = await invoke<DocumentManifest>("doc_new", {
       title,
       widthPt,
       heightPt,
@@ -332,8 +349,48 @@ export const useLuminarStore = create<LuminarStore>((set, get) => ({
   saveDocument: async (path?: string) => {
     const target = path ?? get().filePath;
     if (!target) return;
-    await invoke<string>("doc_save", { path: target });
+    await invoke<void>("doc_save", { path: target });
     set({ filePath: target, dirty: false });
+  },
+
+  importPdf: async (insertAtPage?: number) => {
+    try {
+      const selected = await open({
+        title: "Import PDF Document",
+        multiple: false,
+        filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+      });
+      if (!selected || Array.isArray(selected)) return;
+
+      get().notify("Importing PDF...");
+      const manifest = await invoke<DocumentManifest>("pdf_import", {
+        pdfPath: selected,
+        insertAtPage: insertAtPage ?? null,
+      });
+
+      const targetPageId =
+        manifest.pageOrder[insertAtPage ?? manifest.pageOrder.length - 1] ??
+        manifest.pageOrder[0] ??
+        null;
+      const targetPage = targetPageId ? manifest.pages[targetPageId] : null;
+      const editableLayerId =
+        targetPage?.layerOrder.find((lid) => !manifest.layers[lid]?.isProtectedBase) ??
+        targetPage?.layerOrder[0] ??
+        null;
+
+      set({
+        manifest,
+        dirty: true,
+        activePageId: targetPageId,
+        activeLayerId: editableLayerId,
+        selectedObjectIds: [],
+      });
+      get().notify("PDF imported successfully");
+      setTimeout(() => get().notify(null), 2500);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      get().notify(`PDF Import failed: ${message}`);
+    }
   },
 
   applyPatch: async (patch: CommandPatch) => {
@@ -393,13 +450,25 @@ export const useLuminarStore = create<LuminarStore>((set, get) => ({
   },
 
   undo: async () => {
-    const manifest = await invoke<DocumentManifest>("doc_undo");
-    set({ manifest, dirty: true, selectedObjectIds: [] });
+    const ack = await invoke<PatchAck>("doc_undo");
+    set({
+      revision: ack.revision,
+      canUndo: ack.canUndo,
+      canRedo: ack.canRedo,
+      dirty: true,
+      selectedObjectIds: [],
+    });
   },
 
   redo: async () => {
-    const manifest = await invoke<DocumentManifest>("doc_redo");
-    set({ manifest, dirty: true, selectedObjectIds: [] });
+    const ack = await invoke<PatchAck>("doc_redo");
+    set({
+      revision: ack.revision,
+      canUndo: ack.canUndo,
+      canRedo: ack.canRedo,
+      dirty: true,
+      selectedObjectIds: [],
+    });
   },
 
   setActivePage: (pageId) => set({ activePageId: pageId, selectedObjectIds: [] }),
@@ -425,9 +494,20 @@ export const useLuminarStore = create<LuminarStore>((set, get) => ({
 
   toggleZenMode: () => set((state) => ({ zenMode: !state.zenMode })),
   toggleLayerPanel: () => set((state) => ({ layerPanelOpen: !state.layerPanelOpen })),
+  toggleSettingsModal: (open) =>
+    set((state) => ({
+      settingsModalOpen: typeof open === "boolean" ? open : !state.settingsModalOpen,
+    })),
+  setUiFontScale: (scale) => {
+    const clamped = Math.min(150, Math.max(85, Math.round(scale)));
+    localStorage.setItem("luminar.uiFontScale", String(clamped));
+    document.documentElement.style.fontSize = `${(16 * clamped) / 100}px`;
+    set({ uiFontScale: clamped });
+  },
   openLatexStudio: (objectId = null) =>
     set({ latexModalOpen: true, editingLatexObjectId: objectId }),
   closeLatexStudio: () => set({ latexModalOpen: false, editingLatexObjectId: null }),
   notify: (msg) => set({ toastMessage: msg }),
 }));
+
 

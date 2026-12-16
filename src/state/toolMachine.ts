@@ -222,6 +222,9 @@ class ToolStateMachine {
       case "t":
         this.setTool("text");
         return true;
+      case "k":
+        this.setTool("code");
+        return true;
       case "m":
         this.setTool("latex");
         return true;

@@ -1,22 +1,14 @@
-//! Ring 3: Non-destructive PDFium renderer and native vector PDF exporter.
+//! Ring 3: Non-destructive PDF importer, renderer (PDFium + lopdf fallback),
+//! and native vector PDF exporter.
 //! May import `core::*`. MUST NOT import from `ai_sandbox`.
-//!
-//! Notes:
-//! - Base PDF pages are referenced by asset hash, not re-embedded, so the
-//!   exporter emits only the Luminar annotation layers (ink and frames) on
-//!   blank pages that keep each original MediaBox.
-//! - Ink point coordinates are treated as page-relative points with the origin
-//!   at the top-left corner. They are flipped to PDF's bottom-left origin here.
-//! - Layer opacity is not exported. Object-level opacity needs ExtGState
-//!   resources and is a future addition.
 
 use std::fs;
 use std::path::Path;
 
 use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{ExtendedColorType, ImageEncoder};
 use lopdf::content::{Content, Operation};
-use lopdf::{dictionary, Document as LoDocument, Object, Stream};
+use lopdf::{dictionary, Document as LoDocument, Object, ObjectId, Stream};
 use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
 use uuid::Uuid;
 
@@ -37,7 +29,7 @@ impl PdfEngine {
     }
 
     // ------------------------------------------------------------------------
-    // Import
+    // Import (works with PDFium OR pure-Rust lopdf when pdfium.dll is absent)
     // ------------------------------------------------------------------------
 
     /// Ingests a PDF as an immutable asset and appends (or inserts) one
@@ -56,9 +48,8 @@ impl PdfEngine {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "document.pdf".to_string());
 
-        let hash: String = assets
-            .ingest_bytes(&bytes, &file_name, "application/pdf")
-            .map_err(|e| e.to_string())?;
+        let meta = assets.ingest_bytes(&bytes, &file_name, "application/pdf");
+        let hash = meta.hash;
 
         doc.manifest
             .asset_hashes
@@ -70,22 +61,12 @@ impl PdfEngine {
                 byte_length: bytes.len() as u64,
             });
 
-        let pdfium = bind_pdfium()?;
-        let pdf = pdfium
-            .load_pdf_from_byte_slice(&bytes, None)
-            .map_err(|e| format!("failed to parse PDF: {e}"))?;
+        // Extract exact (width_pt, height_pt) per page using PDFium if present,
+        // otherwise fall back seamlessly to pure-Rust `lopdf`.
+        let page_dimensions = extract_pdf_page_dimensions(&bytes)?;
+        let mut new_page_ids: Vec<UUID> = Vec::with_capacity(page_dimensions.len());
 
-        let page_count = pdf.pages().len();
-        let mut new_page_ids: Vec<UUID> = Vec::with_capacity(page_count as usize);
-
-        for idx in 0..page_count {
-            let page = pdf
-                .pages()
-                .get(idx)
-                .map_err(|e| format!("failed to access PDF page {idx}: {e}"))?;
-            let width_pt = page.width().value as f64;
-            let height_pt = page.height().value as f64;
-
+        for (idx, (width_pt, height_pt)) in page_dimensions.into_iter().enumerate() {
             let page_id = new_id();
             let base_layer_id = new_id();
             let annot_layer_id = new_id();
@@ -151,7 +132,10 @@ impl PdfEngine {
     // Rendering
     // ------------------------------------------------------------------------
 
-    /// Renders one PDF page to PNG bytes. `scale` is clamped to `0.25..=4.0`.
+    /// Renders one PDF page to PNG bytes via PDFium when `pdfium.dll` is
+    /// available. If `pdfium.dll` is not present, returns `Err` so the
+    /// frontend `ViewportEngine` automatically renders the raw PDF bytes via
+    /// Mozilla PDF.js (`pdfjs-dist`).
     pub fn render_page_png(
         &self,
         pdf_bytes: &[u8],
@@ -165,24 +149,27 @@ impl PdfEngine {
             .map_err(|e| format!("failed to parse PDF: {e}"))?;
         let page = pdf
             .pages()
-            .get(page_index)
+            .get(page_index.into())
             .map_err(|e| format!("failed to access PDF page {page_index}: {e}"))?;
 
-        let config = PdfRenderConfig::new().scale_page_by_factor(scale);
+        let config = PdfRenderConfig::new()
+            .scale_page_by_factor(scale)
+            .render_form_data(true)
+            .render_annotations(true);
         let bitmap = page
             .render_with_config(&config)
             .map_err(|e| format!("render failed: {e}"))?;
 
-        let width = bitmap.width() as u32;
-        let height = bitmap.height() as u32;
-        let rgba = bitmap.as_rgba_bytes();
-
-        let image = RgbaImage::from_raw(width, height, rgba)
-            .ok_or_else(|| "rendered bitmap has an unexpected buffer size".to_string())?;
+        let dyn_img = bitmap
+            .as_image()
+            .map_err(|e| format!("bitmap image conversion failed: {e}"))?;
+        let rgba_img = dyn_img.to_rgba8();
+        let width = rgba_img.width();
+        let height = rgba_img.height();
 
         let mut png = Vec::new();
         PngEncoder::new(&mut png)
-            .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+            .write_image(rgba_img.as_raw(), width, height, ExtendedColorType::Rgba8)
             .map_err(|e| format!("PNG encoding failed: {e}"))?;
         Ok(png)
     }
@@ -191,10 +178,6 @@ impl PdfEngine {
     // Vector export
     // ------------------------------------------------------------------------
 
-    /// Exports the annotation layers of every page as a native vector PDF.
-    /// Each output page keeps its original MediaBox. The file is written to a
-    /// temporary sibling and renamed into place, so a crash cannot leave a
-    /// partial PDF at `output_path`.
     pub fn export_vector_pdf(
         &self,
         output_path: &Path,
@@ -270,16 +253,133 @@ impl PdfEngine {
 }
 
 // ============================================================================
+// PAGE DIMENSION EXTRACTION (PDFium with pure-Rust lopdf fallback)
+// ============================================================================
+
+fn extract_pdf_page_dimensions(bytes: &[u8]) -> Result<Vec<(f64, f64)>, String> {
+    if let Ok(pdfium) = bind_pdfium() {
+        if let Ok(pdf) = pdfium.load_pdf_from_byte_slice(bytes, None) {
+            let count = pdf.pages().len();
+            let mut dims = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let page = pdf
+                    .pages()
+                    .get(idx)
+                    .map_err(|e| format!("failed to access PDF page {idx}: {e}"))?;
+                dims.push((page.width().value as f64, page.height().value as f64));
+            }
+            if !dims.is_empty() {
+                return Ok(dims);
+            }
+        }
+    }
+
+    // Pure-Rust lopdf fallback (works with zero native DLLs)
+    let lo_doc =
+        LoDocument::load_mem(bytes).map_err(|e| format!("failed to parse PDF with lopdf: {e}"))?;
+    let pages = lo_doc.get_pages();
+    if pages.is_empty() {
+        return Err("PDF contains no pages".to_string());
+    }
+
+    let mut dims = Vec::with_capacity(pages.len());
+    for (_page_num, page_obj_id) in pages {
+        let (mut w, mut h) = resolve_lopdf_page_size(&lo_doc, page_obj_id);
+        let rotate = resolve_lopdf_rotation(&lo_doc, page_obj_id).rem_euclid(360);
+        if rotate == 90 || rotate == 270 {
+            std::mem::swap(&mut w, &mut h);
+        }
+        dims.push((w, h));
+    }
+
+    Ok(dims)
+}
+
+fn resolve_lopdf_page_size(doc: &LoDocument, page_id: ObjectId) -> (f64, f64) {
+    let mut current = Some(page_id);
+    while let Some(id) = current {
+        if let Ok(dict) = doc.get_dictionary(id) {
+            for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
+                if let Ok(obj) = dict.get(key) {
+                    if let Some((w, h)) = parse_pdf_rect(doc, obj) {
+                        return (w, h);
+                    }
+                }
+            }
+            current = dict.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
+        } else {
+            break;
+        }
+    }
+    // Default US Letter (612 x 792 pt)
+    (612.0, 792.0)
+}
+
+fn resolve_lopdf_rotation(doc: &LoDocument, page_id: ObjectId) -> i64 {
+    let mut current = Some(page_id);
+    while let Some(id) = current {
+        if let Ok(dict) = doc.get_dictionary(id) {
+            if let Ok(rot) = dict.get(b"Rotate") {
+                if let Ok(deg) = rot.as_i64() {
+                    return deg;
+                }
+            }
+            current = dict.get(b"Parent").ok().and_then(|p| p.as_reference().ok());
+        } else {
+            break;
+        }
+    }
+    0
+}
+
+fn parse_pdf_rect(doc: &LoDocument, obj: &Object) -> Option<(f64, f64)> {
+    let resolved = match obj {
+        Object::Reference(id) => doc.get_object(*id).ok()?,
+        other => other,
+    };
+    let arr = resolved.as_array().ok()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let num = |o: &Object| -> Option<f64> {
+        let item = match o {
+            Object::Reference(id) => doc.get_object(*id).ok()?,
+            other => other,
+        };
+        match item {
+            Object::Integer(i) => Some(*i as f64),
+            Object::Real(f) => Some(*f as f64),
+            _ => None,
+        }
+    };
+    let x0 = num(&arr[0])?;
+    let y0 = num(&arr[1])?;
+    let x1 = num(&arr[2])?;
+    let y1 = num(&arr[3])?;
+    let w = (x1 - x0).abs();
+    let h = (y1 - y0).abs();
+    if w > 1.0 && h > 1.0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+// ============================================================================
 // PDFIUM BINDING
 // ============================================================================
 
-/// Binds PDFium from the executable directory, then `./src-tauri/`, then the
-/// system library path. Returns an actionable error if none succeed.
 pub fn bind_pdfium() -> Result<Pdfium, String> {
-    let candidate_paths = [
+    let mut candidate_paths = vec![
         Pdfium::pdfium_platform_library_name_at_path("./"),
         Pdfium::pdfium_platform_library_name_at_path("./src-tauri/"),
     ];
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidate_paths.insert(0, Pdfium::pdfium_platform_library_name_at_path(exe_dir));
+        }
+    }
 
     for path in &candidate_paths {
         if let Ok(bindings) = Pdfium::bind_to_library(path) {
@@ -289,11 +389,7 @@ pub fn bind_pdfium() -> Result<Pdfium, String> {
 
     match Pdfium::bind_to_system_library() {
         Ok(bindings) => Ok(Pdfium::new(bindings)),
-        Err(e) => Err(format!(
-            "PDFium native library not found. Place 'pdfium.dll' (Windows) or \
-             'libpdfium.so' (Linux) next to the executable, in 'src-tauri/', or in \
-             a system library path. Underlying error: {e}"
-        )),
+        Err(e) => Err(format!("PDFium not bundled: {e}")),
     }
 }
 
@@ -341,7 +437,6 @@ fn build_page_operations(doc: &DocumentState, page: &PageNode) -> Result<Vec<Ope
                     let x = t.x as f32;
                     let w = t.width as f32;
                     let h = t.height as f32;
-                    // Top-left origin rectangle converted to PDF bottom-left origin.
                     let y = page_h - (t.y as f32) - h;
                     ops.push(Operation::new("q", vec![]));
                     ops.push(Operation::new("RG", vec![r.into(), g.into(), b.into()]));
@@ -361,9 +456,6 @@ fn build_page_operations(doc: &DocumentState, page: &PageNode) -> Result<Vec<Ope
     Ok(ops)
 }
 
-/// Emits a smooth cubic Bézier path (`m` then `c` segments) through the points
-/// using Catmull-Rom to Bézier conversion. Endpoints are duplicated so the
-/// curve starts and ends exactly on the first and last sample.
 fn append_smooth_stroke(ops: &mut Vec<Operation>, points: &[InkPoint], page_h: f32) {
     let pts: Vec<(f32, f32)> = points
         .iter()
@@ -396,8 +488,6 @@ fn append_smooth_stroke(ops: &mut Vec<Operation>, points: &[InkPoint], page_h: f
     }
 }
 
-/// Parses `#RRGGBB` (or `RRGGBB`) into normalized RGB. Falls back to black on
-/// malformed input.
 fn parse_hex_rgb(hex: &str) -> (f32, f32, f32) {
     let h = hex.trim_start_matches('#');
     if h.len() != 6 {
@@ -415,5 +505,4 @@ fn parse_hex_rgb(hex: &str) -> (f32, f32, f32) {
 fn new_id() -> UUID {
     Uuid::now_v7().to_string()
 }
-
 

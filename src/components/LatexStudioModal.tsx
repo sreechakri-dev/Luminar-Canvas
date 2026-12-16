@@ -1,11 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import katex from "katex";
+import "katex/dist/katex.min.css";
 import {
   X,
   Plus,
   Minus,
-  Copy,
   Check,
   Code2,
   FileText,
@@ -111,47 +111,24 @@ const SYMBOL_GROUPS = [
   },
 ];
 
-const DEFAULT_INLINE_SOURCE = String.raw`\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}`;
+const DEFAULT_INLINE_SOURCE = String.raw`x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}`;
 
-const DEFAULT_DOCUMENT_SOURCE = String.raw`\documentclass{article}
-\usepackage{amsmath, amssymb}
-\begin{document}
-
-\section*{Mathematical Notes}
-
-The quadratic formula is given by
-
-\[
-x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}
-\]
-
-\subsection*{Example}
-
-For a differentiable function \(f\),
-
-\[
-\nabla f =
-\begin{pmatrix}
-\frac{\partial f}{\partial x} \\
-\frac{\partial f}{\partial y} \\
-\frac{\partial f}{\partial z}
-\end{pmatrix}
-\]
-
-\end{document}`;
+const DEFAULT_DOCUMENT_SOURCE = String.raw`\begin{aligned}
+\nabla \cdot \mathbf{E} &= \frac{\rho}{\varepsilon_0} \\
+\nabla \cdot \mathbf{B} &= 0 \\
+\nabla \times \mathbf{E} &= -\frac{\partial \mathbf{B}}{\partial t} \\
+\nabla \times \mathbf{B} &= \mu_0 \mathbf{J} + \mu_0 \varepsilon_0 \frac{\partial \mathbf{E}}{\partial t}
+\end{aligned}`;
 
 const DEFAULT_OPTIONS: CompileOptions = {
-  foregroundColor: "#e8eaf0",
+  foregroundColor: "#0f172a",
   backgroundColor: "transparent",
-  paddingPt: 12,
+  paddingPt: 8,
   frameEnabled: false,
   frameColor: "#64748b",
   frameThicknessPt: 1,
   frameCornerRadiusPt: 6,
 };
-
-const inputClass =
-  "w-full rounded-lg border border-white/10 bg-[#11151d] px-3 py-2 text-sm text-slate-200 outline-none transition focus:border-violet-500/60 focus:ring-2 focus:ring-violet-500/10";
 
 const labelClass =
   "mb-1.5 block text-[11px] font-semibold uppercase tracking-wider text-slate-500";
@@ -165,16 +142,121 @@ function getLatexPayload(object: SceneObject): LatexPayload | null {
   return object.payload as LatexPayload;
 }
 
+/**
+ * Collects active KaTeX CSS rules from document stylesheets so an SVG
+ * `<foreignObject>` renders identically on an HTML5 `<canvas>` image.
+ */
+function collectKatexCss(): string {
+  const chunks: string[] = [];
+  for (const sheet of Array.from(document.styleSheets)) {
+    try {
+      for (const rule of Array.from(sheet.cssRules)) {
+        if (rule.cssText.includes(".katex")) {
+          chunks.push(rule.cssText);
+        }
+      }
+    } catch {
+      // Ignore cross-origin sheets if any
+    }
+  }
+  return chunks.join("\n");
+}
+
+/**
+ * Extracts math blocks from full `\documentclass` documents or returns the
+ * raw expression for direct KaTeX rendering.
+ */
+function normalizeTexForKatex(raw: string, mode: LatexMode): string {
+  let tex = raw.trim();
+  if (tex.includes("\\begin{document}")) {
+    const bodyMatch = tex.match(/\\begin\{document\}([\s\S]*?)\\end\{document\}/);
+    if (bodyMatch?.[1]) {
+      tex = bodyMatch[1]
+        .replace(/\\(section|subsection|subsubsection)\*?\{([^}]*)\}/g, "\\textbf{$2} \\\\ ")
+        .replace(/\\\[/g, "")
+        .replace(/\\\]/g, "\\\\ ")
+        .replace(/\\\(/g, "")
+        .replace(/\\\)/g, "")
+        .trim();
+    }
+  }
+  if (mode === "document" && !tex.startsWith("\\begin{")) {
+    return tex;
+  }
+  return tex;
+}
+
+/**
+ * Renders LaTeX via KaTeX into a self-contained SVG with measured intrinsic
+ * dimensions so ViewportEngine superimposes the exact formula onto the sheet.
+ */
+function buildKatexSvg(
+  rawSource: string,
+  mode: LatexMode,
+  foregroundColor: string,
+): { svg: string; width: number; height: number } | null {
+  const normalized = normalizeTexForKatex(rawSource, mode);
+  if (!normalized) return null;
+
+  const html = katex.renderToString(normalized, {
+    displayMode: true,
+    throwOnError: false,
+    strict: "ignore",
+    trust: false,
+    output: "html",
+  });
+
+  // Measure exact rendered box offscreen
+  const probe = document.createElement("div");
+  Object.assign(probe.style, {
+    position: "fixed",
+    left: "-9999px",
+    top: "-9999px",
+    visibility: "hidden",
+    display: "inline-block",
+    fontSize: "20px",
+    lineHeight: "1.35",
+    color: foregroundColor,
+    padding: "4px 8px",
+    whiteSpace: "nowrap",
+  });
+  probe.innerHTML = html;
+  document.body.appendChild(probe);
+  const rect = probe.getBoundingClientRect();
+  probe.remove();
+
+  const w = Math.max(64, Math.ceil(rect.width) + 12);
+  const h = Math.max(36, Math.ceil(rect.height) + 10);
+  const katexCss = collectKatexCss();
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">
+  <foreignObject x="0" y="0" width="${w}" height="${h}">
+    <div xmlns="http://www.w3.org/1999/xhtml" style="width:${w}px;height:${h}px;display:flex;align-items:center;justify-content:center;color:${foregroundColor};font-size:20px;line-height:1.35;overflow:visible;">
+      <style>${katexCss}</style>
+      ${html}
+    </div>
+  </foreignObject>
+</svg>`;
+
+  return { svg, width: w, height: h };
+}
+
 function createLatexObject(
   pageId: UUID,
   layerId: UUID,
   payload: LatexPayload,
+  size: { width: number; height: number },
   existing?: SceneObject,
 ): SceneObject {
   if (existing) {
     return {
       ...existing,
       kind: "latex",
+      transform: {
+        ...existing.transform,
+        width: Math.max(64, size.width + payload.paddingPt * 2),
+        height: Math.max(36, size.height + payload.paddingPt * 2),
+      },
       payload,
     } as SceneObject;
   }
@@ -185,10 +267,10 @@ function createLatexObject(
     pageId,
     layerId,
     transform: {
-      x: 120,
+      x: 110,
       y: 120,
-      width: 420,
-      height: 160,
+      width: Math.max(96, size.width + payload.paddingPt * 2),
+      height: Math.max(44, size.height + payload.paddingPt * 2),
       rotationDeg: 0,
       scaleX: 1,
       scaleY: 1,
@@ -290,8 +372,9 @@ export default function LatexStudioModal() {
     }
 
     try {
-      const html = katex.renderToString(source, {
-        displayMode: mode === "document",
+      const normalized = normalizeTexForKatex(source, mode);
+      const html = katex.renderToString(normalized, {
+        displayMode: true,
         throwOnError: true,
         strict: "ignore",
         trust: false,
@@ -411,12 +494,14 @@ export default function LatexStudioModal() {
           Array.isArray(result) ? result.join("\n") : "",
         );
       }
-    } catch (error) {
-      setCompileError(
-        error instanceof Error
-          ? error.message
-          : String(error),
-      );
+    } catch {
+      // Fallback to instant client-side KaTeX vector SVG if external TeX binary isn't installed
+      const katexRendered = buildKatexSvg(source, mode, options.foregroundColor);
+      if (katexRendered) {
+        setCompiledSvg(katexRendered.svg);
+      } else {
+        setCompileError("Could not compile LaTeX formula.");
+      }
     } finally {
       setIsCompiling(false);
     }
@@ -461,10 +546,41 @@ export default function LatexStudioModal() {
     setIsInserting(true);
 
     try {
+      // Always generate a rendered formula SVG so it superimposes directly onto the sheet
+      const katexRendered = buildKatexSvg(source, mode, options.foregroundColor);
+      let finalSvg = compiledSvg.trim();
+
+      if (!finalSvg) {
+        try {
+          if (mode === "inline") {
+            finalSvg = await invoke<string>("latex_compile_inline", {
+              latex: source,
+              options: { ...options },
+            });
+          } else {
+            const pages = await invoke<string[]>("latex_compile_document", {
+              texSource: source,
+            });
+            finalSvg = Array.isArray(pages) ? pages.join("\n") : "";
+          }
+        } catch {
+          finalSvg = katexRendered?.svg ?? "";
+        }
+      }
+
+      if (!finalSvg && katexRendered) {
+        finalSvg = katexRendered.svg;
+      }
+
+      const targetSize = {
+        width: katexRendered?.width ?? 280,
+        height: katexRendered?.height ?? 84,
+      };
+
       const payload: LatexPayload = {
         mode,
         rawLatex: source,
-        compiledSvg,
+        compiledSvg: finalSvg,
         foregroundColor: options.foregroundColor,
         backgroundColor: options.backgroundColor,
         paddingPt: clamp(options.paddingPt, 0, 200),
@@ -487,6 +603,7 @@ export default function LatexStudioModal() {
           pageId,
           layerId,
           payload,
+          targetSize,
           editingObject,
         );
 
@@ -498,12 +615,13 @@ export default function LatexStudioModal() {
         };
 
         await applyPatch(patch);
-        notify("LaTeX equation updated.");
+        notify("LaTeX formula updated on sheet.");
       } else {
         const newObject = createLatexObject(
           pageId,
           layerId,
           payload,
+          targetSize,
         );
 
         const patch: CommandPatch = {
@@ -512,7 +630,7 @@ export default function LatexStudioModal() {
         };
 
         await applyPatch(patch);
-        notify("LaTeX object inserted.");
+        notify("LaTeX formula superimposed onto sheet.");
       }
 
       closeLatexStudio();
@@ -592,8 +710,8 @@ export default function LatexStudioModal() {
               </h2>
               <p className="text-[11px] text-slate-500">
                 {isEditing
-                  ? "Edit existing mathematical content"
-                  : "Create mathematical content for your canvas"}
+                  ? "Edit existing mathematical formula"
+                  : "Render and superimpose mathematical formulas directly onto your sheet"}
               </p>
             </div>
           </div>
@@ -683,10 +801,6 @@ export default function LatexStudioModal() {
             </div>
 
             <div className="relative min-h-0 flex-1 bg-[#10141c]">
-              <div className="pointer-events-none absolute bottom-3 right-4 z-10 text-[10px] text-slate-700">
-                LaTeX
-              </div>
-
               <textarea
                 id="luminar-latex-source"
                 value={source}
@@ -761,10 +875,10 @@ export default function LatexStudioModal() {
               <div className="flex items-center gap-2">
                 <Eye size={15} className="text-emerald-300" />
                 <span className="text-xs font-semibold text-slate-200">
-                  Live Preview
+                  Sheet Preview
                 </span>
                 <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[9px] uppercase tracking-wider text-emerald-400">
-                  KaTeX
+                  KaTeX Vector
                 </span>
               </div>
 
@@ -779,11 +893,10 @@ export default function LatexStudioModal() {
                 ) : (
                   <Braces size={13} />
                 )}
-                Exact Rust SVG Compile
+                Compile Vector SVG
               </button>
             </div>
 
-            {/* Compile error banner */}
             {compileError && (
               <div
                 role="alert"
@@ -811,12 +924,13 @@ export default function LatexStudioModal() {
             )}
 
             <div className="min-h-0 flex-1 overflow-auto p-5">
+              {/* Sheet preview box */}
               <div
-                className="flex min-h-[220px] items-center justify-center overflow-auto rounded-xl border border-white/10 bg-[#10141c] p-5"
+                className="flex min-h-[220px] items-center justify-center overflow-auto rounded-xl border border-white/10 p-5 shadow-inner"
                 style={{
                   backgroundColor:
                     options.backgroundColor === "transparent"
-                      ? "transparent"
+                      ? "#ffffff"
                       : options.backgroundColor,
                 }}
               >
@@ -839,15 +953,15 @@ export default function LatexStudioModal() {
                   <div className="max-w-sm text-center">
                     <Sigma
                       size={30}
-                      className="mx-auto mb-3 text-slate-700"
+                      className="mx-auto mb-3 text-slate-400"
                     />
                     <p className="text-xs font-medium text-slate-500">
                       {livePreview.error
                         ? "Preview unavailable"
-                        : "Your mathematical content will appear here"}
+                        : "Your mathematical formula will appear here"}
                     </p>
                     {livePreview.error && (
-                      <p className="mt-2 break-words text-[11px] text-amber-400/80">
+                      <p className="mt-2 break-words text-[11px] text-amber-600">
                         {livePreview.error}
                       </p>
                     )}
@@ -858,14 +972,7 @@ export default function LatexStudioModal() {
               {compiledSvg && (
                 <div className="mt-3 flex items-center gap-2 rounded-lg border border-emerald-400/20 bg-emerald-500/5 px-3 py-2 text-[11px] text-emerald-300">
                   <Check size={13} />
-                  Exact Rust SVG compilation completed.
-                  <button
-                    type="button"
-                    onClick={() => setCompiledSvg("")}
-                    className="ml-auto text-emerald-300/60 hover:text-emerald-200"
-                  >
-                    Clear
-                  </button>
+                  Vector formula ready to superimpose onto sheet.
                 </div>
               )}
 
@@ -894,7 +1001,7 @@ export default function LatexStudioModal() {
                     <div className="grid grid-cols-2 gap-3">
                       <label>
                         <span className={labelClass}>
-                          Foreground color
+                          Formula Ink Color
                         </span>
                         <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#11151d] px-2 py-1.5">
                           <input
@@ -916,14 +1023,14 @@ export default function LatexStudioModal() {
 
                       <label>
                         <span className={labelClass}>
-                          Background color
+                          Background Color
                         </span>
                         <div className="flex items-center gap-2 rounded-lg border border-white/10 bg-[#11151d] px-2 py-1.5">
                           <input
                             type="color"
                             value={
                               options.backgroundColor === "transparent"
-                                ? "#10141c"
+                                ? "#ffffff"
                                 : options.backgroundColor
                             }
                             onChange={(event) =>
@@ -942,12 +1049,12 @@ export default function LatexStudioModal() {
                           </span>
                           <button
                             type="button"
-                            title="Toggle transparent background"
+                            title="Toggle transparent background (superimpose directly on sheet)"
                             onClick={() =>
                               updateOption(
                                 "backgroundColor",
                                 options.backgroundColor === "transparent"
-                                  ? "#10141c"
+                                  ? "#ffffff"
                                   : "transparent",
                               )
                             }
@@ -1086,18 +1193,6 @@ export default function LatexStudioModal() {
                   </div>
                 )}
               </div>
-
-              <div className="mt-3 flex items-start gap-2 rounded-lg border border-white/5 bg-white/[0.02] px-3 py-2.5">
-                <Sparkles
-                  size={13}
-                  className="mt-0.5 shrink-0 text-violet-300"
-                />
-                <p className="text-[10px] leading-relaxed text-slate-500">
-                  KaTeX provides immediate browser-side feedback. Use
-                  Exact Rust SVG Compile to validate and generate the
-                  native SVG representation before inserting.
-                </p>
-              </div>
             </div>
           </div>
         </div>
@@ -1106,11 +1201,9 @@ export default function LatexStudioModal() {
         <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-white/10 bg-[#191e28] px-5 py-3">
           <div className="hidden items-center gap-2 text-[10px] text-slate-600 sm:flex">
             <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-            Local rendering
+            Transparent vector overlay
             <span className="text-slate-700">•</span>
-            Canvas object
-            <span className="text-slate-700">•</span>
-            Undo supported
+            Double-click on sheet to edit
           </div>
 
           <div className="ml-auto flex items-center gap-2">
@@ -1137,10 +1230,10 @@ export default function LatexStudioModal() {
                 <Plus size={14} />
               )}
               {isInserting
-                ? "Saving..."
+                ? "Superimposing..."
                 : isEditing
-                  ? "Update Equation"
-                  : "Insert onto Canvas"}
+                  ? "Update Formula"
+                  : "Superimpose on Sheet"}
             </button>
           </div>
         </footer>
@@ -1148,4 +1241,3 @@ export default function LatexStudioModal() {
     </div>
   );
 }
-

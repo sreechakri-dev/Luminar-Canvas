@@ -22,7 +22,7 @@ tauri-build = { version = "2.5.6", features = [] }
 tauri = { version = "2.13.1", features = ["protocol-asset"] }
 tauri-plugin-dialog = "2.2.1"
 tauri-plugin-fs = "2.2.1"
-tauri-plugin-clipboard-manager = "2.2.2"
+tauri-plugin-clipboard-manager = "2.5"
 
 # Ring 1: Immutable Document Core, Atomic .luminar Storage & WAL Journaling
 serde = { version = "1.0", features = ["derive"] }
@@ -49,11 +49,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.22"
 
 # Ring 4: Optional Local AI Inference (Decoupled via feature flag)
-ort = { version = "2.0.0-rc.9", optional = true }
+
+tempfile = "3"
+kurbo = "0.11"
+roxmltree = "0.20"
 
 [features]
-default = ["local-ai"]
-local-ai = ["dep:ort"]
+default = []
 
 [profile.release]
 opt-level = 3

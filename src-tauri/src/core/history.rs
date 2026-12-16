@@ -2,66 +2,17 @@
 //
 // Ring 1: Command undo/redo and WAL crash recovery.
 // Imports only from `core::*`; never from `engines` or `ai_sandbox`.
-//
-// Compatibility notes for the existing `ipc/commands.rs`:
-// - It calls `apply_and_journal`, `reset_session`, `can_undo` and `can_redo`, so they are provided below.
-// - It passes a `DocumentManifest` where this spec uses `DocumentState`; align the two when `document.rs` is written.
-// - It expects `recover_wal(&mut manifest, &path)`. Use `has_pending_wal` and `recover_pending_wal` here instead.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
-use crate::core::document::{DocumentState, LayerNode, SceneObject};
+use crate::core::document::{CommandPatch, DocumentState, PatchAck};
+use crate::core::storage::AssetStore;
 
 const DEFAULT_MAX_DEPTH: usize = 256;
 const FRAME_HEADER_LEN: usize = 8;
-/// Upper bound on a single WAL frame payload, so a corrupt length field cannot trigger a huge allocation.
 const MAX_FRAME_PAYLOAD: usize = 256 * 1024 * 1024;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum CommandPatch {
-    AddObject {
-        object: SceneObject,
-    },
-    UpdateObject {
-        #[serde(rename = "objectId")]
-        object_id: String,
-        before: SceneObject,
-        after: SceneObject,
-    },
-    DeleteObject {
-        object: SceneObject,
-    },
-    AddLayer {
-        layer: LayerNode,
-    },
-    UpdateLayer {
-        #[serde(rename = "layerId")]
-        layer_id: String,
-        before: LayerNode,
-        after: LayerNode,
-    },
-    ReorderLayers {
-        #[serde(rename = "pageId")]
-        page_id: String,
-        #[serde(rename = "beforeOrder")]
-        before_order: Vec<String>,
-        #[serde(rename = "afterOrder")]
-        after_order: Vec<String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PatchAck {
-    pub revision: u64,
-    pub can_undo: bool,
-    pub can_redo: bool,
-}
 
 pub struct HistoryManager {
     undo_stack: Vec<CommandPatch>,
@@ -106,6 +57,10 @@ impl HistoryManager {
         self.revision
     }
 
+    pub fn wal_path(&self) -> &Path {
+        &self.wal_path
+    }
+
     pub fn set_max_depth(&mut self, depth: usize) {
         self.max_depth = depth.max(1);
         self.enforce_depth();
@@ -126,7 +81,6 @@ impl HistoryManager {
         }
     }
 
-    /// Appends `[u32 LE payload len][u32 LE CRC32][JSON bytes]` and flushes.
     fn append_wal(&mut self, patch: &CommandPatch) -> Result<(), String> {
         let payload = serde_json::to_vec(patch).map_err(|e| format!("WAL serialize failed: {e}"))?;
         if payload.len() > MAX_FRAME_PAYLOAD {
@@ -166,22 +120,15 @@ impl HistoryManager {
         Ok(self.ack())
     }
 
-    /// Alias used by `ipc::commands::doc_apply_patch`; returns the new revision.
-    pub fn apply_and_journal(
-        &mut self,
-        doc: &mut DocumentState,
-        patch: CommandPatch,
-    ) -> Result<u64, String> {
-        self.record_and_apply(doc, patch).map(|ack| ack.revision)
-    }
-
     pub fn undo(&mut self, doc: &mut DocumentState) -> Result<PatchAck, String> {
         let patch = self.undo_stack.pop().ok_or("Nothing to undo")?;
-        let inverse = DocumentState::invert_patch(&patch);
+        let Some(inverse) = DocumentState::invert_patch(&patch) else {
+            self.undo_stack.push(patch);
+            return Err("This action cannot be undone".to_string());
+        };
 
         let result = doc.apply_patch(&inverse).and_then(|_| self.append_wal(&inverse));
         if let Err(e) = result {
-            // Keep stacks consistent on failure.
             self.undo_stack.push(patch);
             return Err(e);
         }
@@ -206,17 +153,14 @@ impl HistoryManager {
         Ok(self.ack())
     }
 
-    /// Clears in-memory history and the WAL for a fresh document session.
-    pub fn reset_session(&mut self, _document_id: &str) -> Result<(), String> {
+    pub fn reset_session(&mut self) -> Result<(), String> {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.revision = 0;
         self.truncate_wal()
     }
 
-    /// Truncates `wal.bin` to 0 bytes and syncs (call after a successful `.luminar` save).
     pub fn truncate_wal(&mut self) -> Result<(), String> {
-        // Drop the append handle first (required on Windows before truncating).
         self.wal_file = None;
 
         {
@@ -242,8 +186,6 @@ impl HistoryManager {
             .unwrap_or(false)
     }
 
-    /// Reads frames sequentially and verifies each CRC32. Stops cleanly at EOF,
-    /// a torn trailing frame, a checksum mismatch, or an undecodable payload.
     pub fn recover_pending_wal(wal_path: &Path) -> Result<Vec<CommandPatch>, String> {
         let bytes = match std::fs::read(wal_path) {
             Ok(b) => b,
@@ -274,7 +216,7 @@ impl HistoryManager {
             let start = offset + FRAME_HEADER_LEN;
             let end = match start.checked_add(len) {
                 Some(end) if end <= bytes.len() => end,
-                _ => break, // torn trailing frame
+                _ => break,
             };
 
             let payload = &bytes[start..end];
@@ -289,6 +231,23 @@ impl HistoryManager {
         }
 
         Ok(patches)
+    }
+
+    /// Replays any pending WAL frames onto `doc` at startup (matching `lib.rs`).
+    pub fn recover(
+        &mut self,
+        doc: &mut DocumentState,
+        _assets: &mut AssetStore,
+    ) -> Result<usize, String> {
+        let patches = Self::recover_pending_wal(&self.wal_path)?;
+        let count = patches.len();
+        for patch in patches {
+            doc.apply_patch(&patch)?;
+            self.undo_stack.push(patch);
+            self.revision += 1;
+        }
+        self.enforce_depth();
+        Ok(count)
     }
 }
 

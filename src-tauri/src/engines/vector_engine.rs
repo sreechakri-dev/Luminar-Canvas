@@ -1,14 +1,7 @@
 // src-tauri/src/engines/vector_engine.rs
 //
 // Ring 3: Raster-to-vector tracer and SVG sanitizer.
-//
-// REQUIRED Cargo.toml ADDITIONS (the uploaded Cargo.toml lacks these two crates):
-//   kurbo      = "0.11"
-//   roxmltree  = "0.20"
-//
-// ASSUMPTION about the Ring 1 API (storage.rs is not generated yet):
-//   `StorageManager::read_asset_bytes(&self, hash: &str) -> Result<Vec<u8>, impl Display>` (async).
-// Rename the call in `VectorEngine::trace_asset_to_svg` if storage.rs exposes a different name.
+// May import `core::*`. MUST NOT import from `ai_sandbox`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -17,7 +10,7 @@ use image::imageops::FilterType;
 use kurbo::{BezPath, Point, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::core::storage::StorageManager;
+use crate::core::storage::AssetStore;
 
 const MAX_TRACE_DIMENSION: u32 = 2048;
 const MAX_SVG_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -54,17 +47,17 @@ impl VectorEngine {
         Self
     }
 
-    /// Loads an asset from storage, traces it, and returns a sanitized SVG string.
+    /// Loads an asset from `AssetStore`, traces it, and returns a sanitized SVG string.
     pub async fn trace_asset_to_svg(
         &self,
         asset_hash: &str,
         params: &VectorTraceParams,
-        storage: &StorageManager,
+        assets: &AssetStore,
     ) -> Result<String, String> {
-        let bytes = storage
-            .read_asset_bytes(asset_hash)
-            .await
-            .map_err(|e| e.to_string())?;
+        let bytes = assets
+            .get(asset_hash)
+            .ok_or_else(|| format!("Asset not found: {asset_hash}"))?
+            .to_vec();
 
         let threshold = params.threshold;
         let tolerance = params.simplify_tolerance;
@@ -564,5 +557,3 @@ fn escape_xml(input: &str, in_attribute: bool) -> String {
     }
     out
 }
-
-

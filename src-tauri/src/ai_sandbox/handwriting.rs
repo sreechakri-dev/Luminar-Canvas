@@ -3,15 +3,6 @@
 // Ring 4: offline `.lumfont` handwriting synthesis. Pure Rust, no network or ML runtime.
 // Imports only from `core::*`.
 //
-// ASSUMPTIONS about `core::document` (document.rs is not in the files you've shared):
-//   InkPoint   { x: f64, y: f64, pressure: f64, tilt_x: f64, tilt_y: f64, dt_ms: f64 }
-//   InkPayload { brush_preset_id: String, style_mode: String, color: String, base_width_pt: f64,
-//                realistic_ink: bool, points: Vec<InkPoint>, synthesized_from_profile: Option<String> }
-// Adjust field types if your document.rs differs (for example if `style_mode` is an enum).
-//
-// ASSUMPTION about supervisor.rs: `run_bounded` accepts a closure returning `Result<T, String>`,
-// as `HandwritingEngine::synthesize_text` does.
-//
 // Coordinates: `origin_x`/`origin_y` is the top-left of the text block in page points (y grows down).
 // The first baseline sits at `origin_y + 0.8 * font_size_pt`.
 // One `InkPayload` is emitted per pen stroke, because `InkPoint` has no pen-up marker.
@@ -20,7 +11,7 @@ use std::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::document::{InkPayload, InkPoint};
+use crate::core::document::{InkPayload, InkPoint, InkStyleMode};
 
 const MAX_LINE_WIDTH_PT: f64 = 480.0;
 const LINE_HEIGHT_EM: f64 = 1.4;
@@ -86,10 +77,10 @@ impl LumFontProfile {
             .unwrap_or_else(|| all[0].clone())
     }
 
-    fn style_mode(&self) -> &'static str {
+    fn style_mode(&self) -> InkStyleMode {
         match self.id.as_str() {
-            "cursive-flow" => "cursive",
-            _ => "monoline",
+            "cursive-flow" => InkStyleMode::Cursive,
+            _ => InkStyleMode::Monoline,
         }
     }
 }
@@ -502,7 +493,7 @@ fn emit_glyph(
 
         out.push(InkPayload {
             brush_preset_id: format!("lumfont-{}", ctx.profile.id),
-            style_mode: ctx.profile.style_mode().to_string(),
+            style_mode: ctx.profile.style_mode(),
             color: ctx.color.to_string(),
             base_width_pt: ctx.base_width_pt,
             realistic_ink: true,

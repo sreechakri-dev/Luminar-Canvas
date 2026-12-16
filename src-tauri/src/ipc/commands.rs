@@ -1,303 +1,285 @@
-use serde::{Deserialize, Serialize};
+// src-tauri/src/ipc/commands.rs
+//
+// Ring 2: Tauri IPC boundary.
+// Thin deserialization -> core/engine/ai_sandbox delegation -> JSON serialization.
+// NOTE: Never hold a `std::sync::MutexGuard` across an `.await`.
+
 use std::path::PathBuf;
-use std::sync::Arc;
 use tauri::State;
-use tokio::sync::RwLock;
 
 use crate::ai_sandbox::handwriting::HandwritingEngine;
 use crate::ai_sandbox::shape_assist::{ShapeAssistEngine, ShapeSuggestion};
-use crate::ai_sandbox::supervisor::{SupervisorState, WorkerSupervisor};
-use crate::core::document::{DocumentManifest, InkPoint, SceneObject};
-use crate::core::history::{CommandPatch, HistoryManager};
-use crate::core::storage::StorageManager;
-use crate::engines::latex_engine::{InlineLatexOptions, LatexEngine};
+use crate::ai_sandbox::supervisor::SandboxHealth;
+use crate::core::document::{
+    CommandPatch, DocumentManifest, DocumentState, InkPoint, PatchAck, SceneObject, UUID,
+};
+use crate::core::history::HistoryManager;
+use crate::core::storage::{load_archive, save_archive, AssetStore};
+use crate::engines::latex_engine::InlineLatexOptions;
 use crate::engines::notebook_engine::NotebookEngine;
-use crate::engines::pdf_engine::{PdfExportOptions, PdfPageMeta, PdfRenderEngine};
 use crate::engines::vector_engine::{VectorEngine, VectorTraceParams};
+use crate::AppState;
 
-/// Shared application state managed by Tauri across all IPC threads.
-pub struct AppState {
-    pub document: Arc<RwLock<DocumentManifest>>,
-    pub history: Arc<RwLock<HistoryManager>>,
-    pub storage: Arc<StorageManager>,
-    pub pdf_engine: Arc<PdfRenderEngine>,
-    pub latex_engine: Arc<LatexEngine>,
-    pub vector_engine: Arc<VectorEngine>,
-    pub notebook_engine: Arc<NotebookEngine>,
-    pub supervisor: Arc<WorkerSupervisor>,
-    pub handwriting_engine: Arc<HandwritingEngine>,
-    pub shape_assist: Arc<ShapeAssistEngine>,
-}
-
-/// Standardized serializable IPC error returned to the frontend without panicking.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct IpcError {
-    pub code: String,
-    pub message: String,
-    pub recoverable: bool,
-}
-
-impl<E: std::fmt::Display> From<E> for IpcError {
-    fn from(err: E) -> Self {
-        Self {
-            code: "LUMINAR_IPC_ERR".to_string(),
-            message: err.to_string(),
-            recoverable: true,
-        }
-    }
-}
-
-pub type IpcResult<T> = Result<T, IpcError>;
-
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PatchAck {
+pub struct RecoveryStatus {
+    pub has_pending_wal: bool,
     pub revision: u64,
     pub can_undo: bool,
     pub can_redo: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TileRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
+    pub sandbox_health: SandboxHealth,
 }
 
 // ============================================================================
-// RING 1: IMMUTABLE DOCUMENT CORE, HISTORY & ATOMIC PERSISTENCE
+// DOCUMENT LIFECYCLE & PERSISTENCE
 // ============================================================================
 
 #[tauri::command]
-pub async fn doc_create(
+pub fn doc_new(
     title: String,
     width_pt: f64,
     height_pt: f64,
     state: State<'_, AppState>,
-) -> IpcResult<DocumentManifest> {
-    let manifest = DocumentManifest::new(title, width_pt, height_pt);
-    {
-        let mut doc_guard = state.document.write().await;
-        *doc_guard = manifest.clone();
+) -> Result<DocumentManifest, String> {
+    if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
+        return Err("Invalid page dimensions".to_string());
     }
-    {
-        let mut hist_guard = state.history.write().await;
-        hist_guard.reset_session(&manifest.id)?;
-    }
+
+    let new_doc = DocumentState::new_blank(title, width_pt, height_pt);
+    let manifest = new_doc.manifest.clone();
+
+    *state.doc.lock().map_err(|e| e.to_string())? = new_doc;
+    *state.assets.lock().map_err(|e| e.to_string())? = AssetStore::default();
+    state
+        .history
+        .lock()
+        .map_err(|e| e.to_string())?
+        .reset_session()?;
+
     Ok(manifest)
 }
 
 #[tauri::command]
-pub async fn doc_open(path: String, state: State<'_, AppState>) -> IpcResult<DocumentManifest> {
-    let archive_path = PathBuf::from(path);
-    let mut manifest = state.storage.open_archive(&archive_path).await?;
+pub fn doc_open(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<DocumentManifest, String> {
+    let archive_path = PathBuf::from(&path);
+    let (mut loaded_doc, mut loaded_assets) =
+        load_archive(&archive_path).map_err(|e| e.to_string())?;
 
-    // Automatically replay any unapplied WAL entries from crash recovery (FR-STO-005)
-    let mut hist_guard = state.history.write().await;
-    hist_guard.recover_wal(&mut manifest, &archive_path)?;
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    history.reset_session()?;
+    let _ = history.recover(&mut loaded_doc, &mut loaded_assets);
 
-    let mut doc_guard = state.document.write().await;
-    *doc_guard = manifest.clone();
+    let manifest = loaded_doc.manifest.clone();
+    *state.doc.lock().map_err(|e| e.to_string())? = loaded_doc;
+    *state.assets.lock().map_err(|e| e.to_string())? = loaded_assets;
+
     Ok(manifest)
 }
 
 #[tauri::command]
-pub async fn doc_save(path: String, state: State<'_, AppState>) -> IpcResult<String> {
-    let target_path = PathBuf::from(&path);
-    let doc_snapshot = state.document.read().await.clone();
+pub fn doc_save(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let archive_path = PathBuf::from(&path);
+
+    let mut doc = state.doc.lock().map_err(|e| e.to_string())?;
+    let assets = state.assets.lock().map_err(|e| e.to_string())?;
+
+    doc.file_path = Some(archive_path.clone());
+    doc.manifest.updated_at = chrono::Utc::now().to_rfc3339();
+
+    save_archive(&archive_path, &mut doc, &assets).map_err(|e| e.to_string())?;
+    doc.dirty = false;
 
     state
-        .storage
-        .save_archive_atomic(&doc_snapshot, &target_path)
-        .await?;
+        .history
+        .lock()
+        .map_err(|e| e.to_string())?
+        .truncate_wal()?;
 
-    let mut hist_guard = state.history.write().await;
-    hist_guard.truncate_wal()?;
-    Ok(path)
+    Ok(())
 }
 
+// ============================================================================
+// DETERMINISTIC MUTATION & UNDO/REDO
+// ============================================================================
+
 #[tauri::command]
-pub async fn doc_apply_patch(
+pub fn doc_apply_patch(
     patch: CommandPatch,
     state: State<'_, AppState>,
-) -> IpcResult<PatchAck> {
-    let mut doc_guard = state.document.write().await;
-    let mut hist_guard = state.history.write().await;
-
-    let revision = hist_guard.apply_and_journal(&mut doc_guard, patch)?;
-    Ok(PatchAck {
-        revision,
-        can_undo: hist_guard.can_undo(),
-        can_redo: hist_guard.can_redo(),
-    })
+) -> Result<PatchAck, String> {
+    let mut doc = state.doc.lock().map_err(|e| e.to_string())?;
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    history.record_and_apply(&mut doc, patch)
 }
 
 #[tauri::command]
-pub async fn doc_undo(state: State<'_, AppState>) -> IpcResult<DocumentManifest> {
-    let mut doc_guard = state.document.write().await;
-    let mut hist_guard = state.history.write().await;
-    hist_guard.undo(&mut doc_guard)?;
-    Ok(doc_guard.clone())
+pub fn doc_undo(state: State<'_, AppState>) -> Result<PatchAck, String> {
+    let mut doc = state.doc.lock().map_err(|e| e.to_string())?;
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    history.undo(&mut doc)
 }
 
 #[tauri::command]
-pub async fn doc_redo(state: State<'_, AppState>) -> IpcResult<DocumentManifest> {
-    let mut doc_guard = state.document.write().await;
-    let mut hist_guard = state.history.write().await;
-    hist_guard.redo(&mut doc_guard)?;
-    Ok(doc_guard.clone())
+pub fn doc_redo(state: State<'_, AppState>) -> Result<PatchAck, String> {
+    let mut doc = state.doc.lock().map_err(|e| e.to_string())?;
+    let mut history = state.history.lock().map_err(|e| e.to_string())?;
+    history.redo(&mut doc)
 }
 
 // ============================================================================
-// RING 3: SPECIALIZED CONTENT ENGINES (PDF, LATEX, VECTOR, NOTEBOOK)
+// RING 3 ENGINES (PDF, LATEX, VECTOR, NOTEBOOK)
 // ============================================================================
 
 #[tauri::command]
-pub async fn doc_export_pdf(
-    output_path: String,
-    options: PdfExportOptions,
-    state: State<'_, AppState>,
-) -> IpcResult<String> {
-    let doc_snapshot = state.document.read().await.clone();
-    let out = PathBuf::from(&output_path);
-    state
-        .pdf_engine
-        .export_vector_pdf(&doc_snapshot, &state.storage, &out, options)
-        .await?;
-    Ok(output_path)
-}
-
-#[tauri::command]
-pub async fn pdf_import(
-    path: String,
+pub fn pdf_import(
+    pdf_path: String,
     insert_at_page: Option<usize>,
     state: State<'_, AppState>,
-) -> IpcResult<(DocumentManifest, Vec<PdfPageMeta>)> {
-    let source_path = PathBuf::from(path);
-    let (asset_hash, pages_meta) = state
-        .pdf_engine
-        .ingest_immutable_pdf(&source_path, &state.storage)
-        .await?;
+) -> Result<DocumentManifest, String> {
+    let path = PathBuf::from(&pdf_path);
+    let mut doc = state.doc.lock().map_err(|e| e.to_string())?;
+    let mut assets = state.assets.lock().map_err(|e| e.to_string())?;
 
-    let mut doc_guard = state.document.write().await;
-    doc_guard.insert_pdf_pages(&asset_hash, &pages_meta, insert_at_page)?;
-    Ok((doc_guard.clone(), pages_meta))
+    state
+        .pdf_engine
+        .import_pdf(&path, &mut doc, &mut assets, insert_at_page)?;
+
+    Ok(doc.manifest.clone())
 }
 
 #[tauri::command]
-pub async fn pdf_render_tile(
+pub fn pdf_render_page(
     asset_hash: String,
-    page_index: usize,
-    zoom: f64,
-    rect: TileRect,
+    page_index: u16,
+    scale: f32,
     state: State<'_, AppState>,
-) -> IpcResult<Vec<u8>> {
-    let png_bytes = state
+) -> Result<Vec<u8>, String> {
+    let pdf_bytes = {
+        let assets = state.assets.lock().map_err(|e| e.to_string())?;
+        assets
+            .get(&asset_hash)
+            .ok_or_else(|| format!("PDF asset not found: {asset_hash}"))?
+            .to_vec()
+    };
+
+    match state
         .pdf_engine
-        .render_tile_png(
-            &asset_hash,
-            page_index,
-            zoom,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            &state.storage,
-        )
-        .await?;
-    Ok(png_bytes)
+        .render_page_png(&pdf_bytes, page_index, scale)
+    {
+        Ok(png_bytes) => Ok(png_bytes),
+        // If native pdfium.dll is not bundled, return the raw PDF bytes so
+        // the WebView renders all text, images, and vectors via PDF.js.
+        Err(_) => Ok(pdf_bytes),
+    }
+}
+
+#[tauri::command]
+pub fn doc_export_pdf(
+    output_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let path = PathBuf::from(&output_path);
+    let doc = state.doc.lock().map_err(|e| e.to_string())?;
+    let assets = state.assets.lock().map_err(|e| e.to_string())?;
+
+    state.pdf_engine.export_vector_pdf(&path, &doc, &assets)
 }
 
 #[tauri::command]
 pub async fn latex_compile_inline(
     latex: String,
-    options: InlineLatexOptions,
+    options: Option<InlineLatexOptions>,
     state: State<'_, AppState>,
-) -> IpcResult<String> {
-    let svg = state
-        .latex_engine
-        .compile_inline_svg(&latex, &options)
-        .await?;
-    Ok(svg)
+) -> Result<String, String> {
+    let opts = options.unwrap_or_default();
+    state.latex_engine.compile_inline_svg(&latex, &opts).await
 }
 
 #[tauri::command]
 pub async fn latex_compile_document(
     tex_source: String,
     state: State<'_, AppState>,
-) -> IpcResult<Vec<String>> {
-    let page_svgs = state
-        .latex_engine
-        .compile_full_document(&tex_source)
-        .await?;
-    Ok(page_svgs)
+) -> Result<Vec<String>, String> {
+    state.latex_engine.compile_full_document(&tex_source).await
 }
 
 #[tauri::command]
 pub async fn vector_trace_image(
     asset_hash: String,
-    params: VectorTraceParams,
+    params: Option<VectorTraceParams>,
     state: State<'_, AppState>,
-) -> IpcResult<String> {
-    let clean_svg = state
-        .vector_engine
-        .trace_asset_to_svg(&asset_hash, &params, &state.storage)
-        .await?;
-    Ok(clean_svg)
+) -> Result<String, String> {
+    let trace_params = params.unwrap_or_default();
+    let assets_clone = state.assets.lock().map_err(|e| e.to_string())?.clone();
+    let engine = VectorEngine::new();
+    engine
+        .trace_asset_to_svg(&asset_hash, &trace_params, &assets_clone)
+        .await
 }
 
 #[tauri::command]
 pub async fn notebook_import(
     path: String,
-    page_id: String,
-    layer_id: String,
-    state: State<'_, AppState>,
-) -> IpcResult<Vec<SceneObject>> {
-    let nb_path = PathBuf::from(path);
-    let objects = state
-        .notebook_engine
-        .parse_ipynb_to_objects(&nb_path, &page_id, &layer_id)
-        .await?;
-    Ok(objects)
+    target_page_id: UUID,
+    target_layer_id: UUID,
+) -> Result<Vec<SceneObject>, String> {
+    let file_path = PathBuf::from(&path);
+    let engine = NotebookEngine::new();
+    engine
+        .parse_ipynb_to_objects(&file_path, &target_page_id, &target_layer_id)
+        .await
 }
 
 // ============================================================================
-// RING 4: SANDBOXED INTELLIGENCE & WATCHDOG-SUPERVISED WORKERS
+// RING 4 AI SANDBOX (FAULT-ISOLATED)
 // ============================================================================
-
-#[tauri::command]
-pub async fn ai_supervisor_status(state: State<'_, AppState>) -> IpcResult<SupervisorState> {
-    Ok(state.supervisor.status().await)
-}
-
-#[tauri::command]
-pub async fn ai_infer_shape(
-    points: Vec<InkPoint>,
-    state: State<'_, AppState>,
-) -> IpcResult<Option<ShapeSuggestion>> {
-    let engine = Arc::clone(&state.shape_assist);
-    let result = state
-        .supervisor
-        .run_bounded("shape_assist", move || engine.recognize_stroke(&points))
-        .await?;
-    Ok(result)
-}
 
 #[tauri::command]
 pub async fn ai_synthesize_handwriting(
     text: String,
     profile_id: String,
     state: State<'_, AppState>,
-) -> IpcResult<Vec<InkPoint>> {
-    let engine = Arc::clone(&state.handwriting_engine);
-    let points = state
-        .supervisor
-        .run_bounded("handwriting_synth", move || {
+) -> Result<Vec<InkPoint>, String> {
+    state.ai_supervisor.execute_sandboxed(
+        "handwriting_synthesis",
+        5_000,
+        move || {
+            let engine = HandwritingEngine::new();
             engine.synthesize_text(&text, &profile_id)
-        })
-        .await?;
-    Ok(points)
+        },
+    )
+}
+
+#[tauri::command]
+pub async fn ai_recognize_shape(
+    points: Vec<InkPoint>,
+    state: State<'_, AppState>,
+) -> Result<Option<ShapeSuggestion>, String> {
+    state.ai_supervisor.execute_sandboxed(
+        "shape_recognition",
+        1_500,
+        move || {
+            let engine = ShapeAssistEngine::default();
+            engine.recognize_stroke(&points)
+        },
+    )
+}
+
+#[tauri::command]
+pub fn get_recovery_status(state: State<'_, AppState>) -> Result<RecoveryStatus, String> {
+    let history = state.history.lock().map_err(|e| e.to_string())?;
+    Ok(RecoveryStatus {
+        has_pending_wal: HistoryManager::has_pending_wal(history.wal_path()),
+        revision: history.revision(),
+        can_undo: history.can_undo(),
+        can_redo: history.can_redo(),
+        sandbox_health: state.ai_supervisor.health(),
+    })
 }
 

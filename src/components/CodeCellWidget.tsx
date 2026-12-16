@@ -10,18 +10,16 @@ import {
   Code2,
   Copy,
   Check,
-  Eye,
   Pencil,
   Hash,
   ChevronDown,
   ChevronUp,
   Terminal,
   Image as ImageIcon,
-  AlertCircle,
   Loader2,
   Save,
   X,
-  Link2,
+  Palette,
 } from "lucide-react";
 
 import { useLuminarStore } from "../state/store";
@@ -46,7 +44,133 @@ interface CodeCellWidgetProps {
 
 type ConnectorAnchor = "top" | "right" | "bottom" | "left";
 
-type CodeTheme = "github-dark" | "github-light";
+type ShikiThemeId =
+  | "github-dark"
+  | "github-light"
+  | "dracula"
+  | "nord"
+  | "one-dark-pro"
+  | "solarized-dark";
+
+interface ThemePalette {
+  id: ShikiThemeId;
+  label: string;
+  shellBg: string;
+  headerBg: string;
+  bodyBg: string;
+  gutterBg: string;
+  footerBg: string;
+  border: string;
+  textPrimary: string;
+  textMuted: string;
+  accentBg: string;
+  accentText: string;
+}
+
+const CODE_THEMES: Record<ShikiThemeId, ThemePalette> = {
+  "github-dark": {
+    id: "github-dark",
+    label: "GitHub Dark",
+    shellBg: "#171c25",
+    headerBg: "#1d2430",
+    bodyBg: "#11151d",
+    gutterBg: "#151a23",
+    footerBg: "#1b212c",
+    border: "rgba(255,255,255,0.1)",
+    textPrimary: "#e2e8f0",
+    textMuted: "#64748b",
+    accentBg: "rgba(139,92,246,0.14)",
+    accentText: "#ddd6fe",
+  },
+  "github-light": {
+    id: "github-light",
+    label: "GitHub Light",
+    shellBg: "#f8fafc",
+    headerBg: "#f1f5f9",
+    bodyBg: "#ffffff",
+    gutterBg: "#f8fafc",
+    footerBg: "#f1f5f9",
+    border: "rgba(15,23,42,0.14)",
+    textPrimary: "#0f172a",
+    textMuted: "#64748b",
+    accentBg: "rgba(59,130,246,0.12)",
+    accentText: "#1d4ed8",
+  },
+  dracula: {
+    id: "dracula",
+    label: "Dracula",
+    shellBg: "#282a36",
+    headerBg: "#21222c",
+    bodyBg: "#282a36",
+    gutterBg: "#242631",
+    footerBg: "#21222c",
+    border: "rgba(189,147,249,0.22)",
+    textPrimary: "#f8f8f2",
+    textMuted: "#6272a4",
+    accentBg: "rgba(189,147,249,0.16)",
+    accentText: "#bd93f9",
+  },
+  nord: {
+    id: "nord",
+    label: "Nord",
+    shellBg: "#2e3440",
+    headerBg: "#272c36",
+    bodyBg: "#2e3440",
+    gutterBg: "#292e39",
+    footerBg: "#272c36",
+    border: "rgba(136,192,208,0.2)",
+    textPrimary: "#eceff4",
+    textMuted: "#7b88a1",
+    accentBg: "rgba(136,192,208,0.16)",
+    accentText: "#88c0d0",
+  },
+  "one-dark-pro": {
+    id: "one-dark-pro",
+    label: "One Dark",
+    shellBg: "#282c34",
+    headerBg: "#21252b",
+    bodyBg: "#282c34",
+    gutterBg: "#242830",
+    footerBg: "#21252b",
+    border: "rgba(97,175,239,0.2)",
+    textPrimary: "#abb2bf",
+    textMuted: "#5c6370",
+    accentBg: "rgba(97,175,239,0.16)",
+    accentText: "#61afef",
+  },
+  "solarized-dark": {
+    id: "solarized-dark",
+    label: "Solarized",
+    shellBg: "#002b36",
+    headerBg: "#073642",
+    bodyBg: "#002b36",
+    gutterBg: "#04303c",
+    footerBg: "#073642",
+    border: "rgba(42,161,152,0.24)",
+    textPrimary: "#93a1a1",
+    textMuted: "#586e75",
+    accentBg: "rgba(42,161,152,0.18)",
+    accentText: "#2aa198",
+  },
+};
+
+const SELECTABLE_LANGUAGES = [
+  "python",
+  "rust",
+  "typescript",
+  "javascript",
+  "cpp",
+  "c",
+  "java",
+  "go",
+  "sql",
+  "bash",
+  "json",
+  "html",
+  "css",
+  "markdown",
+  "text",
+];
 
 const LANGUAGE_ALIASES: Record<string, string> = {
   py: "python",
@@ -118,17 +242,7 @@ function getPayload(obj: CodeSceneObject): CodePayload {
 function normalizeLanguage(language: string): string {
   const normalized = language.trim().toLowerCase();
   const alias = LANGUAGE_ALIASES[normalized] ?? normalized;
-
   return SUPPORTED_LANGUAGES.has(alias) ? alias : "text";
-}
-
-function escapeHtml(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }
 
 function sanitizeSvg(svgSource: string): string {
@@ -226,13 +340,8 @@ function sanitizeSvg(svgSource: string): string {
 function getOutputText(data: string): string {
   try {
     const parsed = JSON.parse(data);
-
     if (typeof parsed === "string") return parsed;
-
-    if (Array.isArray(parsed)) {
-      return parsed.join("");
-    }
-
+    if (Array.isArray(parsed)) return parsed.join("");
     return JSON.stringify(parsed, null, 2);
   } catch {
     return data;
@@ -241,33 +350,8 @@ function getOutputText(data: string): string {
 
 function getBase64ImageSource(data: string): string {
   const trimmed = data.trim();
-
-  if (trimmed.startsWith("data:image/")) {
-    return trimmed;
-  }
-
+  if (trimmed.startsWith("data:image/")) return trimmed;
   return `data:image/png;base64,${trimmed.replace(/\s/g, "")}`;
-}
-
-function getObjectStyle(
-  obj: CodeSceneObject,
-  suppliedStyle?: React.CSSProperties,
-): React.CSSProperties {
-  const transform = obj.transform;
-
-  return {
-    position: "absolute",
-    left: transform.x,
-    top: transform.y,
-    width: transform.width,
-    height: transform.height,
-    transform: `rotate(${transform.rotationDeg}deg) scale(${transform.scaleX}, ${transform.scaleY})`,
-    transformOrigin: "center center",
-    opacity: obj.opacity,
-    visibility: obj.visible ? "visible" : "hidden",
-    pointerEvents: obj.visible ? "auto" : "none",
-    ...suppliedStyle,
-  };
 }
 
 function OutputItem({
@@ -490,6 +574,13 @@ export default function CodeCellWidget({
   const [showLineNumbers, setShowLineNumbers] = useState(
     payload.showLineNumbers,
   );
+  const [themeId, setThemeId] = useState<ShikiThemeId>(() => {
+    const saved = localStorage.getItem("luminar.codeTheme") as ShikiThemeId | null;
+    if (saved && CODE_THEMES[saved]) return saved;
+    return document.documentElement.dataset.theme === "light"
+      ? "github-light"
+      : "github-dark";
+  });
   const [highlightedHtml, setHighlightedHtml] = useState("");
   const [highlightError, setHighlightError] = useState(false);
   const [isHighlighting, setIsHighlighting] = useState(false);
@@ -501,20 +592,11 @@ export default function CodeCellWidget({
   const highlightRequestRef = useRef(0);
 
   const language = normalizeLanguage(payload.language || "text");
-
-  const theme: CodeTheme =
-    document.documentElement.dataset.theme === "light"
-      ? "github-light"
-      : "github-dark";
+  const palette = CODE_THEMES[themeId];
 
   const lineCount = useMemo(
     () => Math.max(1, draftSource.split("\n").length),
     [draftSource],
-  );
-
-  const lineNumberWidth = useMemo(
-    () => `${Math.max(3, String(lineCount).length)}ch`,
-    [lineCount],
   );
 
   useEffect(() => {
@@ -539,7 +621,7 @@ export default function CodeCellWidget({
       try {
         const html = await codeToHtml(payload.source || " ", {
           lang: language,
-          theme,
+          theme: themeId,
           transformers: [
             {
               pre(node) {
@@ -592,7 +674,7 @@ export default function CodeCellWidget({
   }, [
     payload.source,
     language,
-    theme,
+    themeId,
     isEditing,
   ]);
 
@@ -606,6 +688,35 @@ export default function CodeCellWidget({
       textarea.value.length,
     );
   }, [isEditing]);
+
+  const handleThemeChange = useCallback((nextTheme: ShikiThemeId) => {
+    setThemeId(nextTheme);
+    localStorage.setItem("luminar.codeTheme", nextTheme);
+  }, []);
+
+  const handleLanguageChange = useCallback(
+    async (nextLang: string) => {
+      if (nextLang === language) return;
+      const updatedObject: CodeSceneObject = {
+        ...obj,
+        payload: {
+          ...payload,
+          language: nextLang,
+        },
+      };
+      try {
+        await applyPatch({
+          type: "UpdateObject",
+          objectId: obj.id,
+          before: obj,
+          after: updatedObject,
+        });
+      } catch {
+        notify("Unable to change language.");
+      }
+    },
+    [language, obj, payload, applyPatch, notify],
+  );
 
   const handleCopy = useCallback(async () => {
     try {
@@ -710,19 +821,27 @@ export default function CodeCellWidget({
 
   const outputs = payload.outputs ?? [];
 
-  const objectStyle = getObjectStyle(obj, style);
-
   return (
     <article
       data-scene-object-id={obj.id}
       data-scene-object-kind="code"
-      className={`group/code-cell flex min-h-0 flex-col overflow-visible rounded-xl border bg-[#171c25] text-slate-200 shadow-xl shadow-black/20 transition-[border-color,box-shadow] ${
+      className={`group/code-cell relative flex h-full w-full min-h-0 flex-col overflow-visible rounded-xl border shadow-xl shadow-black/20 transition-[border-color,box-shadow] ${
         selected
-          ? "border-violet-400/70 ring-2 ring-violet-400/20"
-          : "border-white/10 hover:border-white/20"
+          ? "border-violet-400/70 ring-2 ring-violet-400/25"
+          : "hover:border-white/25"
       }`}
-      style={objectStyle}
+      style={{
+        backgroundColor: palette.shellBg,
+        borderColor: selected ? undefined : palette.border,
+        color: palette.textPrimary,
+        opacity: obj.opacity,
+        ...style,
+      }}
       onPointerDown={() => onSelect?.(obj.id)}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        if (!isEditing) handleEnterEditMode();
+      }}
     >
       {/* Connector anchor ports */}
       {connectorAnchors.map((anchor) => (
@@ -750,21 +869,70 @@ export default function CodeCellWidget({
       ))}
 
       {/* Header */}
-      <header className="flex min-h-10 shrink-0 items-center gap-2 rounded-t-xl border-b border-white/[0.07] bg-[#1d2430] px-3 py-2">
+      <header
+        className="flex min-h-10 shrink-0 items-center gap-2 rounded-t-xl border-b px-3 py-1.5"
+        style={{
+          backgroundColor: palette.headerBg,
+          borderColor: palette.border,
+        }}
+      >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Code2
             size={14}
-            className="shrink-0 text-violet-300"
+            className="shrink-0"
+            style={{ color: palette.accentText }}
           />
 
-          <span className="rounded-md border border-violet-400/15 bg-violet-500/10 px-2 py-1 font-mono text-[10px] font-semibold lowercase tracking-wide text-violet-200">
-            {language}
-          </span>
+          <select
+            aria-label="Code language"
+            value={language}
+            onPointerDown={(e) => e.stopPropagation()}
+            onChange={(e) => void handleLanguageChange(e.target.value)}
+            className="cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold lowercase tracking-wide outline-none"
+            style={{
+              backgroundColor: palette.accentBg,
+              borderColor: palette.border,
+              color: palette.accentText,
+            }}
+          >
+            {!SELECTABLE_LANGUAGES.includes(language) && (
+              <option value={language}>{language}</option>
+            )}
+            {SELECTABLE_LANGUAGES.map((lang) => (
+              <option key={lang} value={lang} className="bg-slate-900 text-slate-100">
+                {lang}
+              </option>
+            ))}
+          </select>
+
+          <div className="flex items-center gap-1">
+            <Palette size={12} style={{ color: palette.textMuted }} />
+            <select
+              aria-label="Code theme"
+              value={themeId}
+              onPointerDown={(e) => e.stopPropagation()}
+              onChange={(e) => handleThemeChange(e.target.value as ShikiThemeId)}
+              className="cursor-pointer rounded-md border bg-transparent px-1.5 py-0.5 text-[10px] font-medium outline-none"
+              style={{
+                borderColor: palette.border,
+                color: palette.textPrimary,
+              }}
+            >
+              {Object.values(CODE_THEMES).map((t) => (
+                <option key={t.id} value={t.id} className="bg-slate-900 text-slate-100">
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </div>
 
           {payload.executionCount != null && (
-            <span className="flex shrink-0 items-center gap-1 font-mono text-[10px] text-slate-500">
+            <span
+              className="flex shrink-0 items-center gap-1 font-mono text-[10px]"
+              style={{ color: palette.textMuted }}
+            >
               <span>In</span>
-              <span className="text-slate-300">
+              <span style={{ color: palette.textPrimary }}>
                 [{payload.executionCount}]
               </span>
               <span>:</span>
@@ -787,11 +955,11 @@ export default function CodeCellWidget({
               event.stopPropagation();
               void handleLineNumberToggle();
             }}
-            className={`rounded-md p-1.5 transition ${
-              showLineNumbers
-                ? "bg-violet-500/15 text-violet-300"
-                : "text-slate-500 hover:bg-white/5 hover:text-slate-200"
-            }`}
+            className="rounded-md p-1.5 transition hover:bg-white/10"
+            style={{
+              backgroundColor: showLineNumbers ? palette.accentBg : undefined,
+              color: showLineNumbers ? palette.accentText : palette.textMuted,
+            }}
           >
             <Hash size={13} />
           </button>
@@ -805,7 +973,8 @@ export default function CodeCellWidget({
               event.stopPropagation();
               void handleCopy();
             }}
-            className="rounded-md p-1.5 text-slate-500 transition hover:bg-white/5 hover:text-slate-200"
+            className="rounded-md p-1.5 transition hover:bg-white/10"
+            style={{ color: palette.textMuted }}
           >
             {copied ? (
               <Check size={13} className="text-emerald-400" />
@@ -814,7 +983,10 @@ export default function CodeCellWidget({
             )}
           </button>
 
-          <div className="mx-1 h-4 w-px bg-white/10" />
+          <div
+            className="mx-1 h-4 w-px"
+            style={{ backgroundColor: palette.border }}
+          />
 
           {isEditing ? (
             <>
@@ -827,7 +999,8 @@ export default function CodeCellWidget({
                   event.stopPropagation();
                   handleCancelEdit();
                 }}
-                className="rounded-md p-1.5 text-slate-500 transition hover:bg-white/5 hover:text-slate-200"
+                className="rounded-md p-1.5 transition hover:bg-white/10"
+                style={{ color: palette.textMuted }}
               >
                 <X size={13} />
               </button>
@@ -842,7 +1015,11 @@ export default function CodeCellWidget({
                   event.stopPropagation();
                   void handleSave();
                 }}
-                className="flex items-center gap-1.5 rounded-md bg-violet-500/15 px-2 py-1.5 text-[10px] font-semibold text-violet-200 transition hover:bg-violet-500/25 disabled:opacity-50"
+                className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] font-semibold transition hover:opacity-90 disabled:opacity-50"
+                style={{
+                  backgroundColor: palette.accentBg,
+                  color: palette.accentText,
+                }}
               >
                 {isSaving ? (
                   <Loader2 size={12} className="animate-spin" />
@@ -862,7 +1039,8 @@ export default function CodeCellWidget({
                 event.stopPropagation();
                 handleEnterEditMode();
               }}
-              className="flex items-center gap-1.5 rounded-md px-2 py-1.5 text-[10px] font-semibold text-slate-400 transition hover:bg-white/5 hover:text-slate-100"
+              className="flex items-center gap-1.5 rounded-md px-2 py-1 text-[10px] font-semibold transition hover:bg-white/10"
+              style={{ color: palette.textMuted }}
             >
               <Pencil size={12} />
               Edit
@@ -872,13 +1050,21 @@ export default function CodeCellWidget({
       </header>
 
       {/* Code body */}
-      <div className="relative min-h-0 flex-1 overflow-auto bg-[#11151d]">
+      <div
+        className="relative min-h-0 flex-1 overflow-auto"
+        style={{ backgroundColor: palette.bodyBg }}
+      >
         {isEditing ? (
           <div className="flex min-h-full">
             {showLineNumbers && (
               <div
                 aria-hidden="true"
-                className="sticky left-0 flex shrink-0 select-none flex-col border-r border-white/[0.05] bg-[#151a23] px-2.5 py-3 text-right font-mono text-[11px] leading-[1.65] text-slate-600"
+                className="sticky left-0 flex shrink-0 select-none flex-col border-r px-2.5 py-3 text-right font-mono text-[11px] leading-[1.65]"
+                style={{
+                  backgroundColor: palette.gutterBg,
+                  borderColor: palette.border,
+                  color: palette.textMuted,
+                }}
               >
                 {Array.from(
                   { length: lineCount },
@@ -892,14 +1078,25 @@ export default function CodeCellWidget({
             <textarea
               ref={textareaRef}
               value={draftSource}
+              onPointerDown={(e) => e.stopPropagation()}
               onChange={(event) =>
                 setDraftSource(event.target.value)
               }
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSave();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  handleCancelEdit();
+                }
+              }}
               spellCheck={false}
               autoCapitalize="off"
               autoCorrect="off"
               aria-label="Edit code source"
-              className="min-h-[120px] min-w-0 flex-1 resize-none bg-transparent px-3 py-3 font-mono text-[12px] leading-[1.65] text-slate-200 outline-none selection:bg-violet-500/30"
+              className="min-h-[120px] min-w-0 flex-1 resize-none bg-transparent px-3 py-3 font-mono text-[12px] leading-[1.65] outline-none selection:bg-violet-500/30"
+              style={{ color: palette.textPrimary }}
             />
           </div>
         ) : (
@@ -907,7 +1104,12 @@ export default function CodeCellWidget({
             {showLineNumbers && (
               <div
                 aria-hidden="true"
-                className="sticky left-0 z-[1] flex shrink-0 select-none flex-col border-r border-white/[0.05] bg-[#151a23] px-2.5 py-3 text-right font-mono text-[11px] leading-[1.65] text-slate-600"
+                className="sticky left-0 z-[1] flex shrink-0 select-none flex-col border-r px-2.5 py-3 text-right font-mono text-[11px] leading-[1.65]"
+                style={{
+                  backgroundColor: palette.gutterBg,
+                  borderColor: palette.border,
+                  color: palette.textMuted,
+                }}
               >
                 {Array.from(
                   { length: lineCount },
@@ -927,7 +1129,10 @@ export default function CodeCellWidget({
                   }}
                 />
               ) : (
-                <pre className="m-0 min-h-full overflow-x-auto bg-transparent px-3 py-3 font-mono text-[12px] leading-[1.65] text-slate-300">
+                <pre
+                  className="m-0 min-h-full overflow-x-auto bg-transparent px-3 py-3 font-mono text-[12px] leading-[1.65]"
+                  style={{ color: palette.textPrimary }}
+                >
                   <code>{payload.source}</code>
                 </pre>
               )}
@@ -936,7 +1141,8 @@ export default function CodeCellWidget({
                 <div className="pointer-events-none absolute right-3 top-3">
                   <Loader2
                     size={12}
-                    className="animate-spin text-slate-600"
+                    className="animate-spin"
+                    style={{ color: palette.textMuted }}
                   />
                 </div>
               )}
@@ -947,7 +1153,13 @@ export default function CodeCellWidget({
 
       {/* Notebook outputs */}
       {outputs.length > 0 && (
-        <section className="shrink-0 border-t border-white/[0.07] bg-[#151a23]">
+        <section
+          className="shrink-0 border-t"
+          style={{
+            backgroundColor: palette.gutterBg,
+            borderColor: palette.border,
+          }}
+        >
           <button
             type="button"
             onClick={(event) => {
@@ -957,18 +1169,21 @@ export default function CodeCellWidget({
             onPointerDown={(event) => event.stopPropagation()}
             className="flex w-full items-center justify-between px-3 py-2.5 text-left transition hover:bg-white/[0.025]"
           >
-            <span className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            <span
+              className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wider"
+              style={{ color: palette.textMuted }}
+            >
               <Terminal size={12} />
               Outputs
-              <span className="rounded-full bg-white/[0.07] px-1.5 py-0.5 text-[9px] text-slate-500">
+              <span className="rounded-full bg-white/[0.07] px-1.5 py-0.5 text-[9px]">
                 {outputs.length}
               </span>
             </span>
 
             {outputsExpanded ? (
-              <ChevronUp size={13} className="text-slate-500" />
+              <ChevronUp size={13} style={{ color: palette.textMuted }} />
             ) : (
-              <ChevronDown size={13} className="text-slate-500" />
+              <ChevronDown size={13} style={{ color: palette.textMuted }} />
             )}
           </button>
 
@@ -987,8 +1202,15 @@ export default function CodeCellWidget({
       )}
 
       {/* Footer */}
-      <footer className="flex shrink-0 items-center justify-between gap-2 rounded-b-xl border-t border-white/[0.06] bg-[#1b212c] px-3 py-1.5">
-        <span className="flex min-w-0 items-center gap-1.5 truncate text-[9px] text-slate-600">
+      <footer
+        className="flex shrink-0 items-center justify-between gap-2 rounded-b-xl border-t px-3 py-1.5"
+        style={{
+          backgroundColor: palette.footerBg,
+          borderColor: palette.border,
+          color: palette.textMuted,
+        }}
+      >
+        <span className="flex min-w-0 items-center gap-1.5 truncate text-[9px]">
           {payload.origin === "ipynb" ? (
             <>
               <Terminal size={10} />
@@ -1002,12 +1224,12 @@ export default function CodeCellWidget({
           ) : (
             <>
               <Pencil size={10} />
-              Manual code cell
+              Manual code cell (double-click to edit)
             </>
           )}
         </span>
 
-        <span className="shrink-0 font-mono text-[9px] text-slate-600">
+        <span className="shrink-0 font-mono text-[9px]">
           {lineCount} {lineCount === 1 ? "line" : "lines"}
         </span>
       </footer>
