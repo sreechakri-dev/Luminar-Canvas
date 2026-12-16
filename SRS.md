@@ -21,8 +21,7 @@ The SRS will be our primary requirements baseline. The design document, architec
 | Status | Requirements discovery and baseline preparation |
 | Primary platform | Desktop application |
 | Operating model | Local-first |
-| Primary language | Python (proposed) |
-| Interface framework | PySide6 (proposed) |
+
 
 ---
 
